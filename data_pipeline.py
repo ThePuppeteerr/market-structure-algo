@@ -3,11 +3,10 @@
 
 Setup:
     pip install pandas pyarrow requests
-    Node.js installed (for Dukascopy via npx dukascopy-node)
 
 Usage:
     python data_pipeline.py binance            # download Binance 1m monthly zips
-    python data_pipeline.py dukascopy          # download Dukascopy 1m via npx
+    python data_pipeline.py dukascopy          # download Dukascopy 1m daily blocks
     python data_pipeline.py resample           # clean + resample everything found in data/raw
     python data_pipeline.py all
 
@@ -17,12 +16,14 @@ Output:
     data/out/<SYMBOL>_<TF>.csv         resampled bars (timestamps = bar OPEN time)
 """
 import io
-import subprocess
+import lzma
 import sys
+import time
 import zipfile
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -34,13 +35,17 @@ BINANCE_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 BINANCE_MARKET = "spot"            # "spot" (2017+) or "futures/um" (2019+)
 BINANCE_START = date(2017, 8, 1)   # script skips months that 404
 
-DUKA_INSTRUMENTS = {               # dukascopy-node id -> our symbol
-    "xauusd": "XAUUSD",
-    "gbpusd": "GBPUSD",
-    "usdjpy": "USDJPY",
-    "usa500idxusd": "SPX500",
+DUKA_INSTRUMENTS = {               # dukascopy datafeed id -> our symbol
+    "XAUUSD": "XAUUSD",
+    "GBPUSD": "GBPUSD",
+    "USDJPY": "USDJPY",
+    "USA500IDXUSD": "SPX500",
 }
 DUKA_FROM = "2003-05-01"
+DUKA_START = {"SPX500": "2011-09-01"}   # the index feed is empty before this; skips ~3 000 dead requests
+DUKA_POINT = {"XAUUSD": 3, "GBPUSD": 5, "USDJPY": 3, "SPX500": 3}   # decimals in the feed's integer prices
+DUKA_DELAY = 0.5                   # seconds between daily requests; the feed answers bursts with HTTP 429
+DUKA_STREAK = 3                    # consecutive unreachable days before the host is considered down
 
 # Session alignment per symbol: (timezone for bar boundaries, hour the trading day starts, weekly anchor)
 # Forex/metals/CFD: day opens 17:00 New York, week opens Sunday.  Crypto: UTC midnight, week opens Monday.
@@ -89,26 +94,117 @@ def download_binance():
 
 
 # ---------------------------------------------------------------- dukascopy
+# One file per UTC day: LZMA-compressed 24-byte big-endian records of
+# (seconds into the day, open, close, low, high, volume), prices as scaled integers.
+DUKA_URL = ("https://datafeed.dukascopy.com/datafeed/{feed}/{y}/{m0:02d}/{d:02d}/"
+            "BID_candles_min_1.bi5")
+DUKA_REC = np.dtype([("t", ">u4"), ("open", ">i4"), ("close", ">i4"),
+                     ("low", ">i4"), ("high", ">i4"), ("volume", ">f4")])
+
+
+class FeedDown(Exception):
+    """The Dukascopy host is unreachable, as opposed to a single day being absent."""
+
+
+def _duka_day(session, feed: str, day: date, scale: int):
+    url = DUKA_URL.format(feed=feed, y=day.year, m0=day.month - 1, d=day.day)
+    for attempt in range(3):
+        try:
+            r = session.get(url, timeout=60)
+            if r.status_code == 404:
+                return None
+            if r.status_code == 429:
+                raise requests.HTTPError("HTTP 429", response=r)
+            r.raise_for_status()
+            break
+        except requests.RequestException as e:
+            if attempt == 2:
+                raise
+            resp = e.response
+            wait = int(resp.headers.get("Retry-After") or 0) if resp is not None else 0
+            time.sleep(max(wait, 2 ** attempt * 2))
+        finally:
+            time.sleep(DUKA_DELAY)
+    if not r.content:
+        return None
+    data = lzma.decompress(r.content)
+    data = data[:len(data) - len(data) % DUKA_REC.itemsize]   # ignore a truncated trailing record
+    rec = np.frombuffer(data, dtype=DUKA_REC)
+    if not rec.size:
+        return None
+    div = float(10 ** scale)
+    df = pd.DataFrame({k: rec[k] / div for k in ("open", "high", "low", "close")})
+    df["volume"] = rec["volume"].astype(float)
+    df.index = pd.Timestamp(day.year, day.month, day.day, tz="UTC") + pd.to_timedelta(rec["t"], unit="s")
+    df = df[df["volume"] > 0]      # the feed pads closed minutes with flats; those are not trades
+    return df if len(df) else None
+
+
+def _duka_month(session, feed: str, sym: str, y: int, m: int):
+    """Return (bars, failed days). A month is only stored when every day was attempted successfully.
+
+    Raises FeedDown when consecutive days fail, which means the host is down rather than a day being odd.
+    """
+    start = date(y, m, 1)
+    end = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
+    parts, failed, streak = [], [], 0
+    for i in range((end - start).days):
+        day = start + timedelta(i)
+        if day.weekday() == 5:     # nothing trades on Saturday
+            continue
+        try:
+            part = _duka_day(session, feed, day, DUKA_POINT[sym])
+        except (requests.RequestException, lzma.LZMAError) as e:
+            failed.append(f"{day} ({type(e).__name__})")
+            streak += 1
+            if streak >= DUKA_STREAK:
+                raise FeedDown(f"{DUKA_STREAK} consecutive days unreachable, last: {failed[-1]}") from e
+            continue
+        streak = 0
+        if part is not None:
+            parts.append(part)
+    df = pd.concat(parts) if parts else pd.DataFrame()
+    return df, failed
+
+
 def download_dukascopy():
-    for inst, sym in DUKA_INSTRUMENTS.items():
-        out_dir = RAW / "dukascopy" / sym
-        out_dir.mkdir(parents=True, exist_ok=True)
-        cmd = ["npx", "--yes", "dukascopy-node", "-i", inst, "-from", DUKA_FROM,
-               "-to", date.today().isoformat(), "-t", "m1", "-f", "csv",
-               "-dir", str(out_dir), "-fn", f"{sym}_1m"]
-        print(" ".join(cmd))
-        subprocess.run(cmd, check=False)
+    today = date.today()
+    with requests.Session() as session:
+        for feed, sym in DUKA_INSTRUMENTS.items():
+            out_dir = RAW / "dukascopy" / sym
+            out_dir.mkdir(parents=True, exist_ok=True)
+            start = max(date.fromisoformat(DUKA_FROM), date.fromisoformat(DUKA_START.get(sym, DUKA_FROM)))
+            y, m = start.year, start.month
+            while (y, m) <= (today.year, today.month):
+                tag = f"{y}-{m:02d}"
+                dest = out_dir / f"{sym}-1m-{tag}.parquet"
+                current = (y, m) == (today.year, today.month)
+                if not dest.exists() or current:
+                    try:
+                        df, failed = _duka_month(session, feed, sym, y, m)
+                    except FeedDown as e:
+                        print(f"STOP {sym}: {e}. Re-run later to continue from {tag}.")
+                        break
+                    if failed:
+                        # leave the month unwritten so the next run retries it instead of freezing a hole
+                        print(f"FAIL {sym} {tag}, {len(failed)} days unreachable: {', '.join(failed[:5])}"
+                              + (f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""))
+                    elif df.empty:
+                        print(f"---  {sym} {tag}, no data")
+                    else:
+                        tmp = dest.with_name(dest.name + ".tmp")
+                        df.to_parquet(tmp)
+                        tmp.replace(dest)
+                        print(f"ok   {sym} {tag}, {len(df)} bars")
+                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
 
 
 # ---------------------------------------------------------------- load + clean
 def load_raw(sym: str) -> pd.DataFrame:
     parts = []
-    for p in sorted((RAW / "binance" / sym).glob("*.parquet")):
-        parts.append(pd.read_parquet(p))
-    for p in sorted((RAW / "dukascopy" / sym).glob("*.csv")):
-        d = pd.read_csv(p)
-        d.index = pd.to_datetime(d.pop("timestamp"), unit="ms", utc=True)
-        parts.append(d[["open", "high", "low", "close", "volume"]].astype(float))
+    for source in ("binance", "dukascopy"):
+        for p in sorted((RAW / source / sym).glob("*.parquet")):
+            parts.append(pd.read_parquet(p))
     if not parts:
         return pd.DataFrame()
     return pd.concat(parts)
