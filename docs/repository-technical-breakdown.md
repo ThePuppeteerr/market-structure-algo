@@ -99,7 +99,7 @@ https://data.binance.vision/data/<MARKET>/monthly/klines/<SYMBOL>/1m/
 | `DUKA_FROM` | `2003-05-01` | Default earliest possible download date |
 | `DUKA_START` | `SPX500: 2011-09-01` | Symbol-specific later start |
 | `DUKA_POINT` | Per-symbol integer decimal scale | Divisor used to decode integer prices |
-| `DUKA_DELAY` | `0.5` seconds | Requested pacing between daily requests |
+| `DUKA_DELAY` | `1.5` seconds | Requested pacing between daily requests |
 | `DUKA_STREAK` | `3` | Consecutive failures that trigger the host-down circuit breaker |
 
 The current feed map is:
@@ -207,7 +207,9 @@ loaded into memory and parsed before `to_parquet()` writes the destination.
 
 ## 7. Dukascopy download flow
 
-`download_dukascopy()` uses a `requests.Session` and iterates configured feed IDs one month at a time.
+`download_dukascopy()` uses a `requests.Session` and iterates month-first, visiting each configured symbol
+before moving to the next month. This prevents the first symbol from consuming the whole run before the
+remaining symbols begin.
 
 For each instrument, it chooses the later of:
 
@@ -216,8 +218,9 @@ DUKA_FROM
 DUKA_START[symbol], if present
 ```
 
-It then requests every nonsaturday day between the first of the month and the next month's first day.
-Saturdays are skipped without requests because the feed is not expected to produce trading records.
+It then requests nonsaturday days in that month, stopping at the current UTC day for the current month.
+Saturdays are skipped without requests because the feed is not expected to produce trading records. The
+current UTC day is provisional and is fetched again until it becomes a completed day.
 
 ### `.bi5` record format
 
@@ -259,28 +262,33 @@ This does not invent a return or fill a gap; it simply treats padding as non-tra
 - A timeout is 60 seconds.
 
 `lzma.decompress()` is used directly. A decompressed payload that is not a whole multiple of 24 bytes is
-truncated at the last complete record. Empty decompressed payloads and payloads containing no records return
-no data.
+rejected as a failed day rather than silently trimmed. Empty payloads and payloads containing no records
+return no data. Record timestamps must be within the UTC day and strictly increasing.
 
 ### Monthly atomicity and host-down detection
 
-`_duka_month()` does not write a file. It fetches and combines day frames, and returns both bars and a
-failed-day list.
+`_duka_month()` returns bars and a failed-day list. Successful completed days are checkpointed under
+`data/raw/dukascopy/<SYMBOL>/.partial/YYYY-MM/`: nonempty days use a Parquet file and every successful day
+gets a `.done` marker (including 404/no-data days). A failed month therefore retries only days without a
+completion marker. The current day is stored provisionally and requested again on the next run; when it is
+no longer current, it is fetched again and promoted to a completed checkpoint.
 
-A month is only accepted when `failed` is empty:
+A month is written only when `failed` is empty:
 
 1. The month DataFrame is written through a temporary file.
 2. `dest.replace(tmp)` performs the final rename.
-3. No month destination exists if a day was unreachable.
+3. If a day was unreachable, the destination is not updated and the successful-day checkpoints are kept.
+4. After a successful write, completed checkpoints are removed; the current-day provisional checkpoint is
+   retained until that day is finalized.
 
-If failures occur, the month remains unwritten so a later run retries all missing data instead of freezing
-holes. Three consecutive request exceptions raise `FeedDown`, allowing `download_dukascopy()` to stop for
-that instrument and print a circuit-breaker message.
+Three consecutive request, decompression, or payload-validation errors raise `FeedDown`. Since all symbols
+share the same archive host, `download_dukascopy()` stops the run on `FeedDown`; a later run resumes from the
+saved day checkpoints.
 
 This classifies an outage differently from an ordinary missing holiday:
 
 - `404` / no payload means no data for that day.
-- A request exception or LZMA error means the day was not successfully obtained.
+- A request exception, LZMA error, or malformed record payload means the day was not successfully obtained.
 - `FeedDown` means the host appears unavailable, not simply that one calendar day is missing.
 
 ## 8. Raw loading
@@ -512,6 +520,7 @@ The generated-data directories currently contain:
 - 75 for `SOLUSDT`.
 - 12 XAUUSD Dukascopy monthly parquet files.
 - No generated raw monthly files for GBPUSD, USDJPY, or SPX500.
+- The XAUUSD raw files span May 2003 through May 2004, with February 2004 absent.
 
 Clean masters exist for BTCUSDT, ETHUSDT, SOLUSDT, and XAUUSD. CSV outputs exist for the same four symbols,
 for all eight timeframe names.
@@ -536,13 +545,15 @@ the current pipeline if the source data or cleaning rules are updated.
 ### Idempotency
 
 - Binance completed months are skipped unless they are the current month.
-- Dukascopy completed monthly parquet files are skipped.
+- Dukascopy completed monthly parquet files are skipped unless the month is current or has a partial
+  checkpoint directory to resume.
 - Cleaning and resampling can be repeated because they overwrite their clean master and CSV destinations.
 - There is no database migration or append-state tracking.
 
 ### Atomicity
 
-- Dukascopy monthly downloads are atomic through a `.tmp` file and `replace`.
+- Dukascopy monthly downloads are atomic through a `.tmp` file and `replace`; successful historical days
+  are separately checkpointed while a month is incomplete.
 - Binance and generated clean/output files do not use temporary names.
 - A Binance 200 response is parsed before writing, but a direct parquet write could leave a partial file
   if process I/O fails.
@@ -559,7 +570,8 @@ views.
 ### Network behavior
 
 - Binance requests have no explicit retry loop.
-- Dukascopy requests pace each day and retry failures, with a backoff and host-down circuit breaker.
+- Dukascopy requests pace each day and retry failures, honor `Retry-After`, and stop on a host-down circuit
+  breaker. A 429 response means the archive is throttling; another client will use the same endpoint.
 - The current month is an intentionally unstable state for Binance and is refetched repeatedly.
 - Dukascopy 404 is a normal no-data result, while connection, timeout, status, or decompression failures are
   tracked for monthly completeness.
@@ -568,12 +580,14 @@ views.
 
 These are implementation observations, not necessarily defects demanded to be solved:
 
-1. **No automated tests.** There is no test suite for parsers, cleaning filters, DST, or resampling.
-2. **No schema validation.** Column names and dtypes are assumed after parsing; malformed parquet files
-   could raise downstream exceptions.
+1. **Limited automated tests.** Focused Dukascopy tests cover day checkpoint retries, provisional current-day
+   refresh, and truncated-record rejection; there is not a full regression suite for cleaning, DST, or
+   resampling.
+2. **No Parquet schema validation.** Column names and dtypes are assumed after reading existing Parquet
+   files; malformed files could raise downstream exceptions.
 3. **No Binance HTTP retry loop.** A transient non-404 status is reported but the month may remain absent.
-4. **No current-month Dukascopy special handling.** It follows the normal daily loop and may refetch only
-   the current month if the month file is absent or incomplete.
+4. **Existing Dukascopy month files are not audited retroactively.** Missing month files and partial
+   checkpoint directories resume, but files already present are skipped unless their month is current.
 5. **The Dukascopy streak resets after any successful day.** A host that intermittently fails one day at a
    time can take much longer to reach the circuit breaker.
 6. **Cleaning counts do not expose per-row reasons.** Console totals make the operation auditable in
@@ -652,7 +666,8 @@ python data_pipeline.py all
 ```
 
 Before interpreting Dukascopy output, allow the downloader to run long enough to populate complete months.
-Partial monthly failures deliberately leave no destination for that month.
+Partial monthly failures deliberately leave the destination untouched and preserve successful day
+checkpoints for the next run. Do not repeatedly retry while the archive returns 429.
 
 ## 20. Verification checklist
 
@@ -670,6 +685,7 @@ Useful checks after changing a parser or cleaning rule:
 - Verify volume is summed, not averaged or replaced.
 - Verify first/last open and close semantics across bin boundaries.
 - Verify a rerun does not change existing clean or output row counts unexpectedly.
+- Run the focused suite with `python -m unittest discover -s tests -v`.
 
 ## 21. Related repository records
 
@@ -677,3 +693,5 @@ Useful checks after changing a parser or cleaning rule:
 - [Dukascopy migration](dukascopy-migration.md): why the original Node/downloader approach was replaced
   by direct HTTPS and `.bi5` parsing.
 - [Session log](session-log.md): how the README and SVG assets were generated and verified.
+- [Data collection investigation](data-collection-investigation-2026-12-04.md): this session's collection
+  fixes, endpoint checks, alternatives, and verification.

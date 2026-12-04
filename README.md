@@ -20,6 +20,7 @@ order-block logic touches it.
 - [Step 3 · Resample with session alignment](#step-3--resample-with-session-alignment)
 - [Aggregation rules](#aggregation-rules)
 - [Outputs](#outputs)
+- [Structure-model baseline](#structure-model-baseline)
 - [Repository layout](#repository-layout)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -64,8 +65,12 @@ Two sources, both downloaded as raw monthly blocks so a failed run never leaves 
   Files are grouped into monthly parquet blocks, so the layout mirrors Binance.
 - Minutes with zero volume are the feed's flat padding for closed periods, not trades, and are dropped.
 - The archive throttles bursts with HTTP 429, so days are requested serially with a delay and retried with
-  backoff. A month is only written once every one of its days was fetched: an unreachable day is reported
-  and the month left on disk untouched, so re-running fills the hole instead of freezing it.
+  backoff. A month is only written once every one of its days was fetched. Successful days are checkpointed
+  while a month is incomplete, so re-running requests only missing days instead of downloading the whole
+  month again. Symbols are processed month-by-month so a long run does not spend all its time on XAUUSD
+  before beginning the other instruments. The current UTC day stays provisional and is refreshed until it
+  becomes a completed day. A malformed or truncated record payload fails that day rather than silently
+  accepting incomplete data.
 
 ## Step 2 · Clean
 
@@ -155,7 +160,10 @@ download stage has run.
 ```
 market-structure-algo/
 ├─ data_pipeline.py          # the whole pipeline: download, clean, resample
+├─ market_structure_model.py # causal features, labels, model selection and evaluation
+├─ model_api.py              # optional FastAPI prediction service
 ├─ requirements.txt          # pinned Python dependencies
+├─ requirements-ml.txt       # optional model-training and serving dependencies
 ├─ .gitignore                # excludes data/, bytecode and virtualenvs
 ├─ docs/
 │  ├─ session-log.md         # how the README and diagrams were produced
@@ -208,6 +216,55 @@ Example console output:
 BTCUSDT: 4 833 919 -> 4 831 584 rows | removed 0 invalid, 2 335 spikes | 8 gaps >6h (weekends included)
 BTCUSDT: wrote 5m, 15m, 1h, 4h, 1D, 1W, 1M, 1Y
 ```
+
+### Interactive charting
+
+The local Streamlit viewer reads the session-aligned CSVs in `data/out` and renders interactive candles
+using TradingView's open-source Lightweight Charts. Install the optional charting dependency and launch it:
+
+```bash
+pip install -r requirements-charting.txt
+streamlit run chart_app.py
+```
+
+Choose an available instrument and timeframe, switch between candles and a close-price line, toggle volume
+and 20/50-bar moving averages, and select a date range. The chart library is loaded from jsDelivr, so the
+viewer needs an internet connection when it opens. The cleaned `1m` master is read directly from Parquet
+for the selected dates (defaulting to the latest week); resampled outputs cover `5m` through `1Y`. To keep
+the browser responsive, each chart is limited to 100,000 bars.
+
+## Structure-model baseline
+
+The modeling starter turns session-aligned OHLCV bars into causal candle, volatility, confirmed-fractal,
+structure-break, and higher-timeframe features. Higher-timeframe features are joined only after those bars
+have closed. It compares logistic regression and a random forest using expanding-window cross-validation,
+reserves a chronological holdout with a horizon-sized gap, reports classification and probability metrics,
+then saves a deployable artifact.
+
+Install the optional ML and API dependencies, then train a first model:
+
+```bash
+pip install -r requirements-ml.txt
+python market_structure_model.py train BTCUSDT 15m
+```
+
+By default, the trainer uses up to three available higher timeframes, forecasts 24 bars ahead, and labels
+an outcome bullish or bearish when only the corresponding 1.5-ATR barrier is reached; no barrier or both
+barriers reached is neutral. These are explicit baseline assumptions, not a finalized definition of a
+"primary swing" or a promise of profitable predictions. The horizon, barrier, ATR window, and fractal
+confirmation widths are configurable. The holdout report is printed and saved in `models/`; the final
+artifact is refitted on all labeled history after the holdout evaluation.
+
+Run the local prediction API with:
+
+```bash
+uvicorn model_api:app --host 127.0.0.1 --port 8000
+```
+
+`POST /predict/BTCUSDT/15m` accepts closed OHLCV bars as UTC ISO-8601 timestamps in a `bars` object keyed
+by timeframe (including the model's base and context timeframes). The response contains a direction and
+class probabilities. Probabilities are model scores and should be calibrated and paper-tested before
+interpretation as real-world odds or use in trading.
 
 ## Configuration
 

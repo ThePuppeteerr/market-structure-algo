@@ -20,7 +20,8 @@ import lzma
 import sys
 import time
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +45,7 @@ DUKA_INSTRUMENTS = {               # dukascopy datafeed id -> our symbol
 DUKA_FROM = "2003-05-01"
 DUKA_START = {"SPX500": "2011-09-01"}   # the index feed is empty before this; skips ~3 000 dead requests
 DUKA_POINT = {"XAUUSD": 3, "GBPUSD": 5, "USDJPY": 3, "SPX500": 3}   # decimals in the feed's integer prices
-DUKA_DELAY = 0.5                   # seconds between daily requests; the feed answers bursts with HTTP 429
+DUKA_DELAY = 1.5                   # seconds between daily requests; the feed answers bursts with HTTP 429
 DUKA_STREAK = 3                    # consecutive unreachable days before the host is considered down
 
 # Session alignment per symbol: (timezone for bar boundaries, hour the trading day starts, weekly anchor)
@@ -87,7 +88,7 @@ def download_binance():
                 if r.status_code == 200:
                     _binance_read(r.content).to_parquet(dest)
                     print(f"ok   {sym} {tag}")
-                elif r.status_code != 404:
+                elif r.status_code != 404: # skip 404s, they are expected for months with no trades
                     print(f"FAIL {sym} {tag} HTTP {r.status_code}")
                 # current month has no monthly zip yet; re-run later or add daily zips
             y, m = (y + 1, 1) if m == 12 else (y, m + 1)
@@ -100,10 +101,6 @@ DUKA_URL = ("https://datafeed.dukascopy.com/datafeed/{feed}/{y}/{m0:02d}/{d:02d}
             "BID_candles_min_1.bi5")
 DUKA_REC = np.dtype([("t", ">u4"), ("open", ">i4"), ("close", ">i4"),
                      ("low", ">i4"), ("high", ">i4"), ("volume", ">f4")])
-
-
-class FeedDown(Exception):
-    """The Dukascopy host is unreachable, as opposed to a single day being absent."""
 
 
 def _duka_day(session, feed: str, day: date, scale: int):
@@ -121,17 +118,30 @@ def _duka_day(session, feed: str, day: date, scale: int):
             if attempt == 2:
                 raise
             resp = e.response
-            wait = int(resp.headers.get("Retry-After") or 0) if resp is not None else 0
+            retry_after = resp.headers.get("Retry-After") if resp is not None else None
+            try:
+                wait = int(retry_after or 0)
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    wait = max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds()))
+                except (TypeError, ValueError, OverflowError):
+                    wait = 0
             time.sleep(max(wait, 2 ** attempt * 2))
         finally:
             time.sleep(DUKA_DELAY)
     if not r.content:
         return None
     data = lzma.decompress(r.content)
-    data = data[:len(data) - len(data) % DUKA_REC.itemsize]   # ignore a truncated trailing record
+    if len(data) % DUKA_REC.itemsize:
+        raise ValueError(f"truncated Dukascopy record payload for {day}")
     rec = np.frombuffer(data, dtype=DUKA_REC)
     if not rec.size:
         return None
+    if (rec["t"] >= 86400).any() or (np.diff(rec["t"].astype(np.int64)) <= 0).any():
+        raise ValueError(f"invalid or unordered Dukascopy timestamps for {day}")
     div = float(10 ** scale)
     df = pd.DataFrame({k: rec[k] / div for k in ("open", "high", "low", "close")})
     df["volume"] = rec["volume"].astype(float)
@@ -140,21 +150,32 @@ def _duka_day(session, feed: str, day: date, scale: int):
     return df if len(df) else None
 
 
-def _duka_month(session, feed: str, sym: str, y: int, m: int):
-    """Return (bars, failed days). A month is only stored when every day was attempted successfully.
+def _duka_month(session, feed: str, sym: str, y: int, m: int, staging_dir: Path):
+    """Return (bars, failed days), checkpointing successful days until the month is complete.
 
     Raises FeedDown when consecutive days fail, which means the host is down rather than a day being odd.
     """
     start = date(y, m, 1)
-    end = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
+    month_end = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
+    today = datetime.now(timezone.utc).date()
+    end = min(month_end, today + timedelta(days=1))
+    staging_dir.mkdir(parents=True, exist_ok=True)
     parts, failed, streak = [], [], 0
     for i in range((end - start).days):
         day = start + timedelta(i)
         if day.weekday() == 5:     # nothing trades on Saturday
             continue
+        is_today = day == today
+        day_path = staging_dir / f"{day.isoformat()}.parquet"
+        done_path = staging_dir / f"{day.isoformat()}.done"
+        current_path = staging_dir / f"{day.isoformat()}.current"
+        if not is_today and done_path.exists():
+            if day_path.exists():
+                parts.append(pd.read_parquet(day_path))
+            continue
         try:
             part = _duka_day(session, feed, day, DUKA_POINT[sym])
-        except (requests.RequestException, lzma.LZMAError) as e:
+        except (requests.RequestException, lzma.LZMAError, ValueError) as e:
             failed.append(f"{day} ({type(e).__name__})")
             streak += 1
             if streak >= DUKA_STREAK:
@@ -163,40 +184,71 @@ def _duka_month(session, feed: str, sym: str, y: int, m: int):
         streak = 0
         if part is not None:
             parts.append(part)
+        if not is_today:
+            if part is not None:
+                tmp = day_path.with_name(day_path.name + ".tmp")
+                part.to_parquet(tmp)
+                tmp.replace(day_path)
+            done_path.touch()
+            if current_path.exists():
+                current_path.unlink()
+        else:
+            if part is not None:
+                tmp = day_path.with_name(day_path.name + ".tmp")
+                part.to_parquet(tmp)
+                tmp.replace(day_path)
+            elif day_path.exists():
+                day_path.unlink()
+            current_path.touch()
     df = pd.concat(parts) if parts else pd.DataFrame()
     return df, failed
 
 
 def download_dukascopy():
-    today = date.today()
+    today = datetime.now(timezone.utc).date()
+    start_dates = {
+        sym: max(date.fromisoformat(DUKA_FROM), date.fromisoformat(DUKA_START.get(sym, DUKA_FROM)))
+        for sym in DUKA_INSTRUMENTS.values()
+    }
+    first_month = min(start_dates.values()).replace(day=1)
+    month = first_month
     with requests.Session() as session:
-        for feed, sym in DUKA_INSTRUMENTS.items():
-            out_dir = RAW / "dukascopy" / sym
-            out_dir.mkdir(parents=True, exist_ok=True)
-            start = max(date.fromisoformat(DUKA_FROM), date.fromisoformat(DUKA_START.get(sym, DUKA_FROM)))
-            y, m = start.year, start.month
-            while (y, m) <= (today.year, today.month):
-                tag = f"{y}-{m:02d}"
+        while month <= today.replace(day=1):
+            for feed, sym in DUKA_INSTRUMENTS.items():
+                if month < start_dates[sym].replace(day=1):
+                    continue
+                out_dir = RAW / "dukascopy" / sym
+                out_dir.mkdir(parents=True, exist_ok=True)
+                tag = f"{month.year}-{month.month:02d}"
                 dest = out_dir / f"{sym}-1m-{tag}.parquet"
-                current = (y, m) == (today.year, today.month)
-                if not dest.exists() or current:
-                    try:
-                        df, failed = _duka_month(session, feed, sym, y, m)
-                    except FeedDown as e:
-                        print(f"STOP {sym}: {e}. Re-run later to continue from {tag}.")
-                        break
-                    if failed:
-                        # leave the month unwritten so the next run retries it instead of freezing a hole
-                        print(f"FAIL {sym} {tag}, {len(failed)} days unreachable: {', '.join(failed[:5])}"
-                              + (f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""))
-                    elif df.empty:
-                        print(f"---  {sym} {tag}, no data")
-                    else:
-                        tmp = dest.with_name(dest.name + ".tmp")
-                        df.to_parquet(tmp)
-                        tmp.replace(dest)
-                        print(f"ok   {sym} {tag}, {len(df)} bars")
-                y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+                current = month.year == today.year and month.month == today.month
+                staging_dir = out_dir / ".partial" / tag
+                if dest.exists() and not current and not staging_dir.exists():
+                    continue
+                try:
+                    df, failed = _duka_month(
+                        session, feed, sym, month.year, month.month, staging_dir
+                    )
+                except FeedDown as e:
+                    print(f"STOP {sym}: {e}. Re-run later to continue from {tag}.")
+                    return
+                if failed:
+                    # Preserve successful day checkpoints so the retry only requests missing days.
+                    print(f"FAIL {sym} {tag}, {len(failed)} days unreachable: {', '.join(failed[:5])}"
+                          + (f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""))
+                elif df.empty:
+                    print(f"---  {sym} {tag}, no data")
+                else:
+                    tmp = dest.with_name(dest.name + ".tmp")
+                    df.to_parquet(tmp)
+                    tmp.replace(dest)
+                    if not (staging_dir / f"{today.isoformat()}.current").exists():
+                        for checkpoint in staging_dir.iterdir():
+                            checkpoint.unlink()
+                        staging_dir.rmdir()
+                    print(f"ok   {sym} {tag}, {len(df)} bars")
+            month = (month.replace(year=month.year + 1, month=1)
+                     if month.month == 12 else month.replace(month=month.month + 1))
 
 
 # ---------------------------------------------------------------- load + clean

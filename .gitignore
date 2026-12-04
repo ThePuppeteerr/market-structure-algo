@@ -1,6 +1,9 @@
 # Generated market data — rebuilt by data_pipeline.py, never committed
 data/
 
+# Trained model artifacts
+models/
+
 # Python bytecode
 __pycache__/
 *.py[cod]
