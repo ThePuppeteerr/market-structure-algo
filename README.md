@@ -24,8 +24,10 @@ order-block logic touches it.
 - [Detailed model-pipeline breakdown](docs/model-pipeline-session-breakdown.md)
 - [Repository layout](#repository-layout)
 - [Quick start](#quick-start)
+- [Testing](#testing)
 - [Configuration](#configuration)
 - [Design decisions](#design-decisions)
+- [Documentation](#documentation)
 - [Requirements](#requirements)
 
 ---
@@ -163,12 +165,22 @@ market-structure-algo/
 ├─ data_pipeline.py          # the whole pipeline: download, clean, resample
 ├─ market_structure_model.py # causal features, labels, model selection and evaluation
 ├─ model_api.py              # optional FastAPI prediction service
+├─ chart_app.py              # optional Streamlit OHLCV chart viewer
 ├─ requirements.txt          # pinned Python dependencies
 ├─ requirements-ml.txt       # optional model-training and serving dependencies
+├─ requirements-charting.txt  # optional chart-viewer dependencies
+├─ tests/
+│  ├─ test_data_pipeline.py  # download/checkpoint and resampling edge cases
+│  ├─ test_market_structure_model.py
+│  └─ test_chart_app.py
 ├─ .gitignore                # excludes data/, bytecode and virtualenvs
 ├─ docs/
 │  ├─ session-log.md         # how the README and diagrams were produced
 │  ├─ dukascopy-migration.md # how the Dukascopy stage was rebuilt
+│  ├─ troubleshooting-data-pipeline.md
+│  ├─ repository-technical-breakdown.md
+│  ├─ model-pipeline-session-breakdown.md
+│  ├─ data-collection-investigation-2026-12-04.md
 │  └─ assets/                # diagrams used by this README (SVG, no build step)
 └─ data/                     # generated locally — never committed
    ├─ raw/binance/<SYM>/     #   <SYM>-1m-YYYY-MM.parquet
@@ -272,10 +284,33 @@ $env:MODEL_DIR = "models\overlap_1m_5m"
 uvicorn model_api:app --host 127.0.0.1 --port 8000
 ```
 
+Check that the service is ready with `GET /health`, then call
+`POST /predict/<SYMBOL>/<TIMEFRAME>`. The model directory defaults to `models/`, or can be selected with
+the `MODEL_DIR` environment variable. The API verifies that the requested artifact matches the symbol and
+timeframe, rejects unsupported timeframes or missing base bars, and refuses model entries that are not
+fully closed for their timeframe.
+
 `POST /predict/BTCUSDT/15m` accepts closed OHLCV bars as UTC ISO-8601 timestamps in a `bars` object keyed
 by timeframe (including the model's base, 1m/5m, and higher-timeframe contexts). The response contains a
 direction and class probabilities. Probabilities are model scores and should be calibrated and paper-tested
 before interpretation as real-world odds or use in trading.
+
+## Testing
+
+Run the repository unit tests from the project root:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+The suite covers data-pipeline retries and checkpoints, session-time CSV conversion, market-structure
+features and labels, model loading and prediction, API routing, and chart dataset discovery/loading.
+
+For a quicker syntax check:
+
+```powershell
+.\.venv\Scripts\python.exe -m py_compile data_pipeline.py market_structure_model.py model_api.py chart_app.py
+```
 
 ## Configuration
 
@@ -291,6 +326,7 @@ Everything lives at the top of [data_pipeline.py](data_pipeline.py) — no confi
 | `DUKA_START` | Per-symbol later start where the feed has no history (`SPX500` begins in 2011) |
 | `DUKA_POINT` | Decimal places in each instrument's integer prices (`GBPUSD` 5, `USDJPY`/`XAUUSD`/`SPX500` 3) |
 | `DUKA_DELAY` | Seconds between daily requests; the archive answers bursts with HTTP 429 |
+| `DUKA_STREAK` | Consecutive unreachable days that trigger the host-down circuit breaker |
 | `SESSION` | Per-symbol `(timezone, day-start hour, weekly anchor)` |
 | `TIMEFRAMES` / `AGG` | Output ladder and the OHLCV aggregation mapping |
 
@@ -307,6 +343,20 @@ To add an instrument, extend `BINANCE_SYMBOLS` (it defaults to the crypto sessio
   the original files without re-downloading years of history.
 - **Plain files.** Parquet for the master, CSV for the outputs — readable by pandas, DuckDB, a backtester or a
   charting tool with no adapter code.
+
+## Documentation
+
+- [Repository technical breakdown](docs/repository-technical-breakdown.md) — implementation, data flow,
+  configuration and extension points
+- [Model pipeline breakdown](docs/model-pipeline-session-breakdown.md) — feature definitions, evaluation
+  details and baseline limitations
+- [Dukascopy migration](docs/dukascopy-migration.md) — why the native binary archive replaced the Node
+  downloader
+- [Data collection investigation](docs/data-collection-investigation-2026-12-04.md) — latest collector
+  checkpoints and endpoint observations
+- [Pipeline troubleshooting](docs/troubleshooting-data-pipeline.md) — common download, cleanup and
+  resampling failures
+- [Session log](docs/session-log.md) — README and illustration build record
 
 ## Requirements
 
