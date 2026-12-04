@@ -21,6 +21,7 @@ order-block logic touches it.
 - [Aggregation rules](#aggregation-rules)
 - [Outputs](#outputs)
 - [Structure-model baseline](#structure-model-baseline)
+- [Detailed model-pipeline breakdown](docs/model-pipeline-session-breakdown.md)
 - [Repository layout](#repository-layout)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -236,35 +237,45 @@ the browser responsive, each chart is limited to 100,000 bars.
 ## Structure-model baseline
 
 The modeling starter turns session-aligned OHLCV bars into causal candle, volatility, confirmed-fractal,
-structure-break, and higher-timeframe features. Higher-timeframe features are joined only after those bars
-have closed. It compares logistic regression and a random forest using expanding-window cross-validation,
-reserves a chronological holdout with a horizon-sized gap, reports classification and probability metrics,
-then saves a deployable artifact.
+structure-break, and multi-timeframe features. Higher-timeframe features are joined only after those bars
+have closed. Available 1m and 5m patterns are summarized inside each base-timeframe bar (including 15m),
+using only completed sub-bars; the 1m master is read from `data/clean/<SYMBOL>_1m.parquet`. It compares
+logistic regression and a random forest using expanding-window cross-validation, reserves a chronological
+holdout with a horizon-sized gap, reports classification and probability metrics, then saves a deployable
+artifact.
 
 Install the optional ML and API dependencies, then train a first model:
 
 ```bash
 pip install -r requirements-ml.txt
-python market_structure_model.py train BTCUSDT 15m
+python market_structure_model.py train BTCUSDT 15m --model-dir models/overlap_1m_5m
 ```
 
-By default, the trainer uses up to three available higher timeframes, forecasts 24 bars ahead, and labels
-an outcome bullish or bearish when only the corresponding 1.5-ATR barrier is reached; no barrier or both
-barriers reached is neutral. These are explicit baseline assumptions, not a finalized definition of a
-"primary swing" or a promise of profitable predictions. The horizon, barrier, ATR window, and fractal
-confirmation widths are configurable. The holdout report is printed and saved in `models/`; the final
+By default, the trainer includes 1m and 5m when available, plus up to three available higher timeframes. It
+forecasts 24 bars ahead and labels an outcome bullish or bearish when only the corresponding 1.5-ATR
+barrier is reached; no barrier or both barriers reached is neutral. These are explicit baseline assumptions,
+not a finalized definition of a "primary swing" or a promise of profitable predictions. The horizon,
+barrier, ATR window, and fractal confirmation widths are configurable. The holdout report is printed and
+saved with the model; this command creates
+`models/overlap_1m_5m/BTCUSDT_15m.joblib`, leaving any existing model artifact untouched. The final
 artifact is refitted on all labeled history after the holdout evaluation.
+
+In the recorded BTC 15m run, adding 1m/5m features did not improve classification holdout scores
+(macro-F1 0.3539 versus 0.3552 for the earlier model). The detailed feature definitions, evaluation
+metrics, artifact comparison, and limitations are in the
+[model-pipeline session breakdown](docs/model-pipeline-session-breakdown.md).
 
 Run the local prediction API with:
 
-```bash
+```powershell
+$env:MODEL_DIR = "models\overlap_1m_5m"
 uvicorn model_api:app --host 127.0.0.1 --port 8000
 ```
 
 `POST /predict/BTCUSDT/15m` accepts closed OHLCV bars as UTC ISO-8601 timestamps in a `bars` object keyed
-by timeframe (including the model's base and context timeframes). The response contains a direction and
-class probabilities. Probabilities are model scores and should be calibrated and paper-tested before
-interpretation as real-world odds or use in trading.
+by timeframe (including the model's base, 1m/5m, and higher-timeframe contexts). The response contains a
+direction and class probabilities. Probabilities are model scores and should be calibrated and paper-tested
+before interpretation as real-world odds or use in trading.
 
 ## Configuration
 

@@ -1,8 +1,9 @@
 """FastAPI service for saved market-structure model artifacts."""
 
+import os
 import re
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import joblib
 import pandas as pd
@@ -31,8 +32,13 @@ class PredictionRequest(BaseModel):
     bars: Dict[str, List[Bar]]
 
 
-def create_app(model_dir: Path = DEFAULT_MODEL_DIR) -> FastAPI:
+def create_app(model_dir: Optional[Path] = None) -> FastAPI:
+    if model_dir is None:
+        model_dir = Path(os.environ.get("MODEL_DIR", str(DEFAULT_MODEL_DIR)))
+    else:
+        model_dir = Path(model_dir)
     app = FastAPI(title="Market Structure Model API", version="0.1.0")
+    loaded_models = {}
 
     @app.get("/health")
     def health():
@@ -72,7 +78,9 @@ def create_app(model_dir: Path = DEFAULT_MODEL_DIR) -> FastAPI:
             bars_by_timeframe[context_timeframe] = frame
 
         try:
-            artifact = joblib.load(path)
+            if path not in loaded_models:
+                loaded_models[path] = joblib.load(path)
+            artifact = loaded_models[path]
             if artifact.get("symbol") != symbol or artifact.get("timeframe") != timeframe:
                 raise HTTPException(status_code=409, detail="model artifact identity does not match request")
             return predict_latest(artifact, bars_by_timeframe)

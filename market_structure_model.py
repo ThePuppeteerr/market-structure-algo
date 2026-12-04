@@ -93,7 +93,7 @@ def load_bars(path: Path, timeframe: Optional[str] = None) -> pd.DataFrame:
 
 def _past_features(frame: pd.DataFrame, config: Mapping[str, int]) -> pd.DataFrame:
     """Features only use the current and earlier bars; swings appear on confirmation."""
-    bars = normalize_bars(frame)
+    bars = frame
     close, high, low = bars["close"], bars["high"], bars["low"]
     previous_close = close.shift(1)
     true_range = pd.concat(
@@ -150,12 +150,131 @@ def _past_features(frame: pd.DataFrame, config: Mapping[str, int]) -> pd.DataFra
     return features
 
 
+def _lower_timeframe_features(frame: pd.DataFrame, config: Mapping[str, int]) -> pd.DataFrame:
+    """Small causal feature set for aggregating intrabar patterns into parent bars."""
+    bars = frame
+    close, high, low = bars["close"], bars["high"], bars["low"]
+    features = pd.DataFrame(index=bars.index)
+    features["return_1"] = np.log(close).diff()
+    features["range_pct"] = (high - low) / close
+    features["body_pct"] = (close - bars["open"]) / close
+    features["up_bar"] = (close > bars["open"]).astype(float)
+
+    volume_mean = bars["volume"].rolling(48, min_periods=24).mean()
+    volume_std = bars["volume"].rolling(48, min_periods=24).std()
+    features["volume_z_48"] = (bars["volume"] - volume_mean) / volume_std.replace(0, np.nan)
+
+    left, right = config["pivot_left"], config["pivot_right"]
+    candidate_high = high.shift(right)
+    candidate_low = low.shift(right)
+    pivot_high = candidate_high.notna()
+    pivot_low = candidate_low.notna()
+    for offset in range(1, left + 1):
+        pivot_high &= candidate_high >= high.shift(right + offset)
+        pivot_low &= candidate_low <= low.shift(right + offset)
+    for offset in range(right):
+        pivot_high &= candidate_high > high.shift(offset)
+        pivot_low &= candidate_low < low.shift(offset)
+
+    last_high = candidate_high.where(pivot_high).ffill()
+    last_low = candidate_low.where(pivot_low).ffill()
+    prior_high, prior_low = last_high.shift(1), last_low.shift(1)
+    features["break_up"] = (close > prior_high).astype(float).where(prior_high.notna(), 0.0)
+    features["break_down"] = (close < prior_low).astype(float).where(prior_low.notna(), 0.0)
+    bias = pd.Series(
+        np.select([features["break_up"].eq(1), features["break_down"].eq(1)], [1, -1], default=np.nan),
+        index=bars.index,
+    )
+    features["structure_bias"] = bias.ffill().fillna(0.0)
+    features["swing_high_distance_pct"] = (close - last_high) / close
+    features["swing_low_distance_pct"] = (close - last_low) / close
+    return features.astype("float32")
+
+
+def _aggregate_lower_timeframe(
+    base: pd.DataFrame,
+    base_features: pd.DataFrame,
+    context_bars: pd.DataFrame,
+    base_timeframe: str,
+    context_timeframe: str,
+    config: Mapping[str, int],
+) -> pd.DataFrame:
+    """Aggregate only completed sub-bars falling inside each parent bar."""
+    lower_delta = timeframe_delta(context_timeframe)
+    base_delta = timeframe_delta(base_timeframe)
+    if lower_delta >= base_delta:
+        raise ValueError(f"context timeframe {context_timeframe} must be lower than {base_timeframe}")
+
+    lower = normalize_bars(context_bars)
+    lower_features = _lower_timeframe_features(lower, config)
+    base_ns = base.index.asi8
+    lower_ns = lower.index.asi8
+    positions = np.searchsorted(base_ns, lower_ns, side="right") - 1
+    within_base = positions >= 0
+    safe_positions = np.maximum(positions, 0)
+    interval_start = base_ns[safe_positions]
+    interval_end = interval_start + base_delta.value
+    lower_end = lower_ns + lower_delta.value
+    complete_in_parent = (
+        within_base
+        & (lower_ns >= interval_start)
+        & (lower_end <= interval_end)
+    )
+    if not complete_in_parent.any():
+        return pd.DataFrame(index=base.index)
+
+    selected = lower_features.iloc[np.flatnonzero(complete_in_parent)].copy()
+    selected["_base_position"] = positions[complete_in_parent]
+    grouped = selected.groupby("_base_position", sort=True).agg({
+        "return_1": ["sum", "std", "max", "min"],
+        "range_pct": ["mean", "max"],
+        "body_pct": ["sum"],
+        "up_bar": ["mean"],
+        "volume_z_48": ["mean"],
+        "break_up": ["sum"],
+        "break_down": ["sum"],
+        "structure_bias": ["last"],
+        "swing_high_distance_pct": ["last"],
+        "swing_low_distance_pct": ["last"],
+    })
+    grouped.columns = [f"micro_{context_timeframe}_{name}_{agg}" for name, agg in grouped.columns]
+    grouped = grouped.reindex(range(len(base)))
+    grouped.index = base.index
+
+    atr_pct = base_features["atr_pct"].replace(0, np.nan)
+    grouped[f"micro_{context_timeframe}_range_atr_mean"] = (
+        grouped[f"micro_{context_timeframe}_range_pct_mean"] / atr_pct
+    )
+    grouped[f"micro_{context_timeframe}_range_atr_max"] = (
+        grouped[f"micro_{context_timeframe}_range_pct_max"] / atr_pct
+    )
+    grouped[f"micro_{context_timeframe}_body_atr_sum"] = (
+        grouped[f"micro_{context_timeframe}_body_pct_sum"] / atr_pct
+    )
+    for side in ("high", "low"):
+        distance = f"micro_{context_timeframe}_swing_{side}_distance_pct_last"
+        grouped[f"micro_{context_timeframe}_swing_{side}_distance_atr"] = grouped[distance] / atr_pct
+
+    expected_bars = base_delta / lower_delta
+    counts = np.bincount(positions[complete_in_parent], minlength=len(base))
+    grouped[f"micro_{context_timeframe}_coverage"] = counts / expected_bars
+    return grouped
+
+
+def _feature_timeframe(column: str) -> Optional[str]:
+    if column.startswith("micro_"):
+        timeframe = column.split("_", 2)[1]
+    else:
+        timeframe = column.split("_", 1)[0]
+    return timeframe if timeframe in TIMEFRAME_MINUTES else None
+
+
 def build_features(
     bars_by_timeframe: Mapping[str, pd.DataFrame],
     base_timeframe: str,
     config: Mapping[str, int],
 ) -> pd.DataFrame:
-    """Build base and as-of aligned higher-timeframe features without lookahead."""
+    """Build causal higher-timeframe snapshots and lower-timeframe overlap features."""
     if base_timeframe not in bars_by_timeframe:
         raise ValueError(f"missing base timeframe {base_timeframe}")
     base = normalize_bars(bars_by_timeframe[base_timeframe])
@@ -165,28 +284,32 @@ def build_features(
     for timeframe, context_bars in bars_by_timeframe.items():
         if timeframe == base_timeframe:
             continue
-        if timeframe_delta(timeframe) <= timeframe_delta(base_timeframe):
-            raise ValueError(f"context timeframe {timeframe} must exceed {base_timeframe}")
-        context = normalize_bars(context_bars)
-        context_features = _past_features(context, config)
-        available = context_features.copy()
-        available.insert(0, "available_at", context.index + timeframe_delta(timeframe))
-        available = available.rename(
-            columns={column: f"{timeframe}_{column}" for column in context_features.columns}
-        )
-        aligned = pd.merge_asof(
-            pd.DataFrame({"decision_at": decision_time}, index=base.index).sort_values("decision_at"),
-            available.sort_values("available_at"),
-            left_on="decision_at",
-            right_on="available_at",
-            direction="backward",
-            allow_exact_matches=True,
-        )
-        features = features.join(aligned.drop(columns=["decision_at", "available_at"]).set_axis(base.index))
+        if timeframe_delta(timeframe) < timeframe_delta(base_timeframe):
+            overlap = _aggregate_lower_timeframe(
+                base, features, context_bars, base_timeframe, timeframe, config
+            )
+            features = features.join(overlap)
+        else:
+            context = normalize_bars(context_bars)
+            context_features = _past_features(context, config)
+            available = context_features.copy()
+            available.insert(0, "available_at", context.index + timeframe_delta(timeframe))
+            available = available.rename(
+                columns={column: f"{timeframe}_{column}" for column in context_features.columns}
+            )
+            aligned = pd.merge_asof(
+                pd.DataFrame({"decision_at": decision_time}, index=base.index).sort_values("decision_at"),
+                available.sort_values("available_at"),
+                left_on="decision_at",
+                right_on="available_at",
+                direction="backward",
+                allow_exact_matches=True,
+            )
+            features = features.join(aligned.drop(columns=["decision_at", "available_at"]).set_axis(base.index))
 
     features = features.replace([np.inf, -np.inf], np.nan)
     features.index.name = "timestamp"
-    return features
+    return features.astype("float32")
 
 
 def make_dataset(
@@ -228,7 +351,9 @@ def make_dataset(
         & future_low.notna()
         & atr.notna()
     )
-    return features.loc[valid], labels.loc[valid].astype("int8")
+    labels = labels.loc[valid].astype("int8")
+    labels.index.name = features.index.name
+    return features.loc[valid], labels
 
 
 def _model_candidates():
@@ -338,11 +463,11 @@ def train_model(
         "symbol": symbol,
         "timeframe": timeframe,
         "feature_columns": list(features.columns),
-        "context_timeframes": [
-            column.split("_", 1)[0]
+        "context_timeframes": sorted({
+            context
             for column in features.columns
-            if column.endswith("_return_1")
-        ],
+            if (context := _feature_timeframe(column)) is not None and context != timeframe
+        }, key=lambda item: TIMEFRAME_MINUTES[item]),
         "config": dict(config),
         "labels": LABEL_NAMES,
         "selected_model": selected_name,
@@ -363,6 +488,19 @@ def train_model(
 
 def predict_latest(artifact: Mapping, bars_by_timeframe: Mapping[str, pd.DataFrame]) -> dict:
     features = build_features(bars_by_timeframe, artifact["timeframe"], artifact["config"])
+    missing_columns = set(artifact["feature_columns"]) - set(features.columns)
+    if missing_columns:
+        missing_contexts = sorted(
+            context
+            for column in missing_columns
+            if (context := _feature_timeframe(column)) is not None
+            and context != artifact["timeframe"]
+        )
+        if missing_contexts:
+            raise ValueError(
+                f"missing context timeframe bars: {', '.join(sorted(set(missing_contexts)))}"
+            )
+        raise ValueError(f"missing model features: {', '.join(sorted(missing_columns))}")
     features = features.dropna(subset=artifact["feature_columns"])
     if features.empty:
         raise ValueError("not enough closed bars to compute model features")
@@ -386,11 +524,21 @@ def predict_latest(artifact: Mapping, bars_by_timeframe: Mapping[str, pd.DataFra
 
 def _context_timeframes(base_timeframe: str, available: Sequence[str]) -> list:
     base_minutes = timeframe_delta(base_timeframe)
-    return [
+    available = set(available)
+    lower = [
         timeframe
-        for timeframe in available
-        if timeframe in TIMEFRAME_MINUTES and timeframe_delta(timeframe) > base_minutes
-    ][:3]
+        for timeframe in ("1m", "5m")
+        if timeframe in available and timeframe_delta(timeframe) < base_minutes
+    ]
+    higher = sorted(
+        (
+            timeframe
+            for timeframe in available
+            if timeframe in TIMEFRAME_MINUTES and timeframe_delta(timeframe) > base_minutes
+        ),
+        key=lambda item: TIMEFRAME_MINUTES[item],
+    )[:3]
+    return sorted(lower + higher, key=lambda item: TIMEFRAME_MINUTES[item])
 
 
 def _load_closed_bars(path: Path, timeframe: str) -> pd.DataFrame:
@@ -402,6 +550,25 @@ def _load_closed_bars(path: Path, timeframe: str) -> pd.DataFrame:
     return bars
 
 
+def _bars_path(
+    symbol: str,
+    timeframe: str,
+    data_dir: Path,
+    minute_data_dir: Path,
+) -> Path:
+    candidates = []
+    if timeframe == "1m":
+        candidates.append(Path(minute_data_dir) / f"{symbol}_1m.parquet")
+    candidates.append(Path(data_dir) / f"{symbol}_{timeframe}.csv")
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        f"no {timeframe} bars found for {symbol}; checked "
+        + ", ".join(str(path) for path in candidates)
+    )
+
+
 def train_from_files(
     symbol: str,
     timeframe: str,
@@ -409,15 +576,21 @@ def train_from_files(
     model_dir: Path,
     context_timeframes: Sequence[str],
     config: Mapping[str, int],
+    minute_data_dir: Path = Path("data/clean"),
 ) -> dict:
     if timeframe not in TIMEFRAME_MINUTES:
         raise ValueError(f"unsupported timeframe: {timeframe}")
-    bars = {timeframe: _load_closed_bars(Path(data_dir) / f"{symbol}_{timeframe}.csv", timeframe)}
+    bars = {
+        timeframe: _load_closed_bars(
+            _bars_path(symbol, timeframe, data_dir, minute_data_dir), timeframe
+        )
+    }
     for context_timeframe in context_timeframes:
-        if timeframe_delta(context_timeframe) <= timeframe_delta(timeframe):
-            raise ValueError(f"context timeframe {context_timeframe} must exceed {timeframe}")
+        if context_timeframe == timeframe:
+            raise ValueError(f"context timeframe must differ from base timeframe {timeframe}")
         bars[context_timeframe] = _load_closed_bars(
-            Path(data_dir) / f"{symbol}_{context_timeframe}.csv", context_timeframe
+            _bars_path(symbol, context_timeframe, data_dir, minute_data_dir),
+            context_timeframe,
         )
     features, labels = make_dataset(bars, timeframe, config)
     return train_model(
@@ -447,6 +620,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     train_parser.add_argument("symbol")
     train_parser.add_argument("timeframe", choices=TIMEFRAME_MINUTES)
     train_parser.add_argument("--data-dir", type=Path, default=Path("data/out"))
+    train_parser.add_argument("--minute-data-dir", type=Path, default=Path("data/clean"))
     train_parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     train_parser.add_argument("--context-timeframes", nargs="*", default=None)
     train_parser.add_argument("--horizon-bars", type=int, default=24)
@@ -465,13 +639,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         path.stem.rsplit("_", 1)[-1]
         for path in Path(args.data_dir).glob(f"{args.symbol}_*.csv")
     ]
+    if (args.minute_data_dir / f"{args.symbol}_1m.parquet").is_file():
+        available.append("1m")
     contexts = (
         args.context_timeframes
         if args.context_timeframes is not None
         else _context_timeframes(args.timeframe, available)
     )
     artifact = train_from_files(
-        args.symbol, args.timeframe, args.data_dir, args.model_dir, contexts, _default_config(args)
+        args.symbol,
+        args.timeframe,
+        args.data_dir,
+        args.model_dir,
+        contexts,
+        _default_config(args),
+        minute_data_dir=args.minute_data_dir,
     )
     print(json.dumps({
         "artifact": str(Path(args.model_dir) / f"{args.symbol}_{args.timeframe}.joblib"),
